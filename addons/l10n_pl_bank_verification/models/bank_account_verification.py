@@ -241,17 +241,17 @@ class BankAccountVerification(models.Model):
                 continue
 
         # Filter create values if a verification already exists
-        failed_verifications = verifications.filtered(lambda verif: verif.verification_status in ('incomplete_partner', 'partner_not_found', 'error'))
+        failed_verifications = verifications.filtered(lambda verif: verif.verification_status in ('incomplete_partner', 'not_found_partner', 'error'))
         partner_bank_vat2failed_verification = failed_verifications.grouped(lambda verif: (verif.partner_bank_account_number, verif.partner_vat))
         partner_bank_vat2verification = verifications.grouped(lambda verif: (verif.partner_bank_account_number, verif.partner_vat))
         to_create = []
         for vals in create_vals:
             # verif exists but failed so modify it to keep latest value
-            if verif := partner_bank_vat2failed_verification.get((vals['partner_bank_account_number'], vals['partner_vat'])):
+            if verif := partner_bank_vat2failed_verification.get((vals.get('partner_bank_account_number', False), vals.get('partner_vat', False))):
                 verif.sudo().write(vals)
 
             # verification exists
-            elif partner_bank_vat2verification.get((vals['partner_bank_account_number'], vals['partner_vat'])):
+            elif partner_bank_vat2verification.get((vals.get('partner_bank_account_number', False), vals.get('partner_vat', False))):
                 continue
 
             # verification doesn't exist
@@ -275,7 +275,7 @@ class BankAccountVerification(models.Model):
         params = params or {}
         if not endpoint.startswith('/api/search/nips/') or '://' in endpoint or endpoint.startswith('//'):
             raise ValueError("Invalid Polish bank verification API endpoint")
-        url = f'https://wl-api.mf.gov.pl{endpoint}'
+        url = f'https://wykazpodatnikowvat.mf.gov.pl{endpoint}'
         response = requests.request(
             'GET',
             url,

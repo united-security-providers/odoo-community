@@ -336,7 +336,7 @@ class Field(MetaField('DummyField', (object,), {}), typing.Generic[T]):
         self.args = self._args__ = {key: val for key, val in kwargs.items() if val is not SENTINEL}
 
     def __str__(self):
-        if self.name is None:
+        if getattr(self, 'name', None) is None:
             return "<%s.%s>" % (__name__, type(self).__name__)
         return "%s.%s" % (self.model_name, self.name)
 
@@ -1660,6 +1660,7 @@ class Float(Field[float]):
         return self._min_display_digits
 
     _related__digits = property(attrgetter('_digits'))
+    _related__min_display_digits = property(attrgetter('_min_display_digits'))
 
     def _description_digits(self, env):
         return self.get_digits(env)
@@ -3306,19 +3307,21 @@ class Many2one(_Relational[M]):
             cache.set(record, self, self.convert_to_cache(value, record, validate=False))
 
     def convert_to_column(self, value, record, values=None, validate=True):
+        if validate:
+            value = self.convert_to_cache(value, record)
         return value or None
 
     def convert_to_cache(self, value, record, validate=True):
         # cache format: id or None
         if type(value) is int or type(value) is NewId:
-            id_ = value
+            id_ = None if value == 0 else value
         elif isinstance(value, BaseModel):
             if validate and (value._name != self.comodel_name or len(value) > 1):
                 raise ValueError("Wrong value for %s: %r" % (self, value))
             id_ = value._ids[0] if value._ids else None
         elif isinstance(value, tuple):
             # value is either a pair (id, name), or a tuple of ids
-            id_ = value[0] if value else None
+            return self.convert_to_cache(value[0], record, validate=validate) if value else None
         elif isinstance(value, dict):
             # return a new record (with the given field 'id' as origin)
             comodel = record.env[self.comodel_name]
@@ -4230,6 +4233,10 @@ class PropertiesDefinition(Field):
 
         return value
 
+    def convert_to_export(self, value, record):
+        # record format -> export format (the JSON the import reads back)
+        return json.dumps(value) if value else ''
+
     @classmethod
     def _validate_properties_definition(cls, properties_definition, env):
         """Raise an error if the property definition is not valid."""
@@ -4245,8 +4252,6 @@ class PropertiesDefinition(Field):
                     ', '.join(invalid_keys),
                 )
 
-            check_property_field_value_name(property_definition['name'])
-
             required_keys = set(cls.REQUIRED_KEYS) - property_definition_keys
             if required_keys:
                 raise ValueError(
@@ -4257,6 +4262,7 @@ class PropertiesDefinition(Field):
             property_name = property_definition.get('name')
             if not property_name or property_name in properties_names:
                 raise ValueError(f'The property name {property_name!r} is not set or duplicated.')
+            check_property_field_value_name(property_name)
             properties_names.add(property_name)
 
             property_type = property_definition.get('type')
@@ -4962,8 +4968,15 @@ class Many2many(_RelationalMulti[M]):
             **kwargs
         )
 
+    def setup_related(self, model):
+        super().setup_related(model)
+        self._setup_relation(model)
+
     def setup_nonrelated(self, model):
         super().setup_nonrelated(model)
+        self._setup_relation(model)
+
+    def _setup_relation(self, model):
         # 2 cases:
         # 1) The ondelete attribute is defined and its definition makes sense
         # 2) The ondelete attribute is explicitly defined as 'set null' for a m2m,

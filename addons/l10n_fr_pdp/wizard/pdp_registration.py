@@ -13,7 +13,7 @@ _logger = logging.getLogger(__name__)
 
 class PdpRegistration(models.TransientModel):
     _name = 'pdp.registration'
-    _description = "PDP Registration"
+    _description = "Approved Platform Registration"
 
     company_id = fields.Many2one(
         comodel_name='res.company',
@@ -32,6 +32,7 @@ class PdpRegistration(models.TransientModel):
         required=True,
         help="The identifier starts with the SIREN, the part after the SIREN is optional. The expected format of the identifier is: SIREN, SIREN_SIRET, SIREN_SIRET_CodeRoutage or SIREN_SuffixeAdressage",
     )
+    # DEPRECATED - was for the pre-prod phase
     pdp_pilot_phase = fields.Boolean(
         related='company_id.l10n_fr_pdp_pilot_phase',
         readonly=False,
@@ -235,6 +236,14 @@ class PdpRegistration(models.TransientModel):
         if not self.contact_email or not single_email_re.match(self.contact_email):
             raise ValidationError(self.env._("Invalid email address '%s'", self.contact_email))
         base_url = self.company_id._pdp_get_iap_url()
+        if self.env['res.company'].search_count([
+            ('peppol_eas', '=', '0225'),
+            ('peppol_endpoint', '=like', f'{self.siren_number}%'),
+            ('account_peppol_proxy_state', 'in', ('receiver', 'smp_registration')),
+        ], limit=1):
+            # Another company/branch on same db registered with the same siren (and so will do the same kyc)
+            return self.button_register_pdp_participant()
+
         response = iap_tools.iap_jsonrpc(f'{base_url}/api/id_authentication/1/authentication', params={
             'db_uuid': self.env['ir.config_parameter'].sudo().get_param('database.uuid'),
             'vat': self._get_kyc_siren(),
@@ -330,6 +339,15 @@ class PdpRegistration(models.TransientModel):
 
     def button_cancel_authentication(self):
         self.ensure_one()
+        base_url = self.company_id._pdp_get_iap_url()
+        response = iap_tools.iap_jsonrpc(f'{base_url}/api/id_authentication/1/cancel_authentication', params={
+            'db_uuid': self.env['ir.config_parameter'].sudo().get_param('database.uuid'),
+            'object_uuid': self.pdp_authentication_uuid,
+        })
+        if response.get('kyc_status') == 'success' and response.get('active'):
+            raise UserError(self.env._("This authentication was already successful. Please use the refresh button to update its status."))
+        if error := response.get('error'):
+            _logger.warning("Received error while cancelling process %s : %s", self.pdp_authentication_uuid, error)
         self.pdp_kyc_status = 'fail'
         return {
             'type': 'ir.actions.client',
@@ -338,7 +356,7 @@ class PdpRegistration(models.TransientModel):
                 'message': self.env._("Authentication cancelled"),
                 'type': 'danger',
                 'next': {'type': 'ir.actions.act_window_close'},
-            }
+            },
         }
 
     def button_register_pdp_participant(self):
@@ -351,7 +369,7 @@ class PdpRegistration(models.TransientModel):
             raise UserError(self.env._("Cannot register a user with a '%s' application", pdp_state_translated))
 
         if self.company_id.account_edi_proxy_client_ids.filtered(lambda u: u.proxy_type == 'peppol'):
-            raise UserError(self.env._("There is a connection to Peppol (non-PA) already"))
+            raise UserError(self.env._("There is already another e-invoicing connection."))
 
         if not self.env["res.company"]._check_pdp_identifier(self.pdp_identifier):
             raise UserError(self.env._("The Identifier is not valid. The expected format is: SIREN, SIREN_SIRET, SIREN_SIRET_CodeRoutage or SIREN_SuffixeAdressage"))

@@ -11,7 +11,7 @@ from psycopg2 import errors as pgerrors
 from odoo import api, fields, models, _
 from odoo.osv import expression
 from odoo.tools import DEFAULT_SERVER_DATETIME_FORMAT, mute_logger
-from odoo.exceptions import ValidationError, UserError
+from odoo.exceptions import AccessError, ValidationError, UserError
 from odoo.tools import SQL, unique
 
 from odoo.addons.account.models.account_move import BYPASS_LOCK_CHECK
@@ -30,7 +30,7 @@ _ref_company_registry = {
 class AccountFiscalPosition(models.Model):
     _name = 'account.fiscal.position'
     _description = 'Fiscal Position'
-    _order = 'sequence'
+    _order = 'sequence, id'
     _check_company_auto = True
     _check_company_domain = models.check_company_domain_parent_of
 
@@ -289,6 +289,8 @@ class AccountFiscalPosition(models.Model):
         )[0]
 
     def action_create_foreign_taxes(self):
+        if not (self.env.is_admin() or self.env.user.has_group('account.group_account_manager')):
+            raise AccessError(_("Only Accounting managers can create foreign taxes."))
         self.ensure_one()
         template_code = self.env['account.chart.template']._guess_chart_template(self.country_id)
         template = self.env['account.chart.template']._get_chart_template_mapping()[template_code]
@@ -820,6 +822,15 @@ class ResPartner(models.Model):
                 moves.line_ids.with_context(bypass_lock_check=BYPASS_LOCK_CHECK).partner_id = partner.commercial_partner_id
                 moves.with_context(bypass_lock_check=BYPASS_LOCK_CHECK).commercial_partner_id = partner.commercial_partner_id
                 partner._message_log(body=_("The commercial partner has been updated for all related accounting entries."))
+
+        if 'lang' in vals:
+            Move = self.env['account.move']
+            draft_invoices = Move.sudo().search([
+                ('partner_id', 'in', self.ids),
+                ('state', '=', 'draft'),
+                ('move_type', 'in', Move.get_sale_types(include_receipts=True)),
+            ])
+            self.env.add_to_compute(Move._fields['narration'], draft_invoices)
         return res
 
     @api.model_create_multi
@@ -833,6 +844,10 @@ class ResPartner(models.Model):
                     vals['customer_rank'] = 1
                 elif is_supplier and 'supplier_rank' not in vals:
                     vals['supplier_rank'] = 1
+        for vals in vals_list:
+            if 'invoice_edi_format' in vals:
+                # The constraints on stored fields run before the inverse, so store the format they must see
+                vals['invoice_edi_format_store'] = vals['invoice_edi_format'] or 'none'
         return super().create(vals_list)
 
     @api.ondelete(at_uninstall=False)
@@ -922,7 +937,10 @@ class ResPartner(models.Model):
         normalized_vat = vat.replace(' ', '').replace('.', '')
         country_prefix = re.match('^[a-zA-Z]{2}|^', vat).group()
 
-        criteria = [{'domain': [('vat', 'in', (normalized_vat, vat))]}]
+        criteria = []
+        if country_code := customer_values.get('country_code'):
+            criteria.append({'domain': [('vat', 'in', (normalized_vat, vat)), ('country_id.code', '=', country_code.upper())]})
+        criteria.append({'domain': [('vat', 'in', (normalized_vat, vat))]})
         extra_vat_values = self._get_country_specific_vat_variants(normalized_vat, country_prefix)
         if extra_vat_values:
             criteria.append({'domain': [('vat', 'in', extra_vat_values)]})

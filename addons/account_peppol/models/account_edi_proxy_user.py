@@ -4,6 +4,7 @@ import logging
 import re
 from datetime import timedelta
 from lxml import etree
+from markupsafe import Markup
 
 from odoo import _, api, fields, models, modules, tools
 from odoo.exceptions import UserError
@@ -154,6 +155,7 @@ class AccountEdiProxyClientUser(models.Model):
         :return: the created invoice if the document was saved, `False` if it was not
         """
         self.ensure_one()
+        partner_endpoint = self._context.get('peppol_sender_identifier')
         journal, move_type = self._peppol_get_import_journal_and_move_type(attachment)
         if not journal:
             return False
@@ -167,21 +169,51 @@ class AccountEdiProxyClientUser(models.Model):
         if 'is_in_extractable_state' in move._fields:
             move.is_in_extractable_state = False
         try:
-            move._extend_with_attachments(attachment, new=True)
+            if move._extend_with_attachments(attachment, new=True):
+                move._message_log(
+                    body=self.env._(
+                        "%(proxy_type)s document (UUID: %(uuid)s) has been received successfully from %(partner_endpoint)s",
+                        proxy_type=dict(self._fields['proxy_type']._description_selection(self.env))[self.proxy_type],
+                        uuid=uuid,
+                        partner_endpoint=partner_endpoint,
+                    ),
+                    attachment_ids=attachment.ids,
+                )
+                move._autopost_bill()
+            else:
+                move.message_post(
+                    body=self.env._("There was an error while importing the bill, you can find attached the incoming XML"),
+                )
+        except Exception as err:
+            _logger.exception(
+                "Unexpected error occurred during the import of bill with id %s (%s uuid: %s, attachment: %s, partner_endpoint: %s)",
+                move.id, self.proxy_type, uuid, attachment.id, partner_endpoint,
+            )
             move._message_log(
-                body=self.env._(
-                    "%(proxy_type)s document (UUID: %(uuid)s) has been received successfully",
-                    proxy_type=dict(self._fields['proxy_type']._description_selection(self.env))[self.proxy_type],
-                    uuid=uuid,
+                body=Markup("%s<br/>%s") % (
+                    self.env._(
+                        "Error importing %(proxy_type)s document (UUID: %(uuid)s):",
+                        proxy_type=dict(self._fields['proxy_type']._description_selection(self.env))[self.proxy_type],
+                        uuid=uuid,
+                    ),
+                    str(err)
                 ),
                 attachment_ids=attachment.ids,
             )
-            move._autopost_bill()
-        except Exception:
-            _logger.exception("Unexpected error occurred during the import of bill with id %s", move.id)
-
         attachment.write({'res_model': 'account.move', 'res_id': move.id})
         return move
+
+    def _get_type_code(self, attachment):
+        try:
+            xml_tree = etree.fromstring(attachment.raw)
+        except etree.XMLSyntaxError:
+            xml_tree = etree.fromstring(REMOVE_EMBEDDED_DOCUMENT_BINARY_OBJECT_RE.sub(b'', attachment.raw))
+            _logger.warning("The Peppol XML file was trimmed after huge node tree error for attachment ID %s", attachment.id)
+        return (
+            xml_tree.findtext('.//{*}InvoiceTypeCode')
+            or xml_tree.findtext('.//{*}CreditNoteTypeCode')
+            or xml_tree.findtext('./{*}ExchangedDocument/{*}TypeCode')
+        )
 
     def _peppol_get_import_journal_and_move_type(self, attachment):
         # Self-billed invoices are invoices which your customer creates on your behalf and sends you via Peppol.
@@ -190,26 +222,16 @@ class AccountEdiProxyClientUser(models.Model):
         journal = self.company_id.peppol_purchase_journal_id
         move_type = 'in_invoice'
         error_msg = "The Peppol XML file is invalid or empty for attachment ID %s"
-
         try:
-            xml_tree = etree.fromstring(attachment.raw)
-        except etree.XMLSyntaxError:
-            try:
-                xml_tree = etree.fromstring(REMOVE_EMBEDDED_DOCUMENT_BINARY_OBJECT_RE.sub(b'', attachment.raw))
-            except (etree.XMLSyntaxError, ValueError):
-                _logger.exception(error_msg, attachment.id)
-                return journal, move_type
-            _logger.warning("The Peppol XML file was trimmed after huge node tree error for attachment ID %s", attachment.id)
-        except ValueError:
+            type_code = self._get_type_code(attachment)
+        except (etree.XMLSyntaxError, ValueError):
             _logger.exception(error_msg, attachment.id)
             return journal, move_type
 
-        invoice_type_code = xml_tree.findtext('.//{*}InvoiceTypeCode')
-        credit_note_type_code = xml_tree.findtext('.//{*}CreditNoteTypeCode')
-        if invoice_type_code in ['389', '527'] or credit_note_type_code == '261':
-            # 329/527: Self-billing invoice; 261: Self-billing credit note
+        if type_code in ['389', '527', '261']:
+            # 389/527: Self-billing invoice; 261: Self-billing credit note
             journal = self._peppol_get_import_sale_journal(self.company_id)
-            move_type = 'out_invoice' if invoice_type_code else 'out_refund'
+            move_type = 'out_invoice' if type_code in ['389', '527'] else 'out_refund'
         return journal, move_type
 
     def _peppol_get_duplicate_message_uuids(self, message_uuids):
@@ -230,7 +252,8 @@ class AccountEdiProxyClientUser(models.Model):
             'domain': {
                 'direction': 'incoming',
                 'errors': False,
-            }
+            },
+            'limit': job_count,
         }
         for edi_user in self:
             edi_user = edi_user.with_company(edi_user.company_id)
@@ -247,6 +270,7 @@ class AccountEdiProxyClientUser(models.Model):
                 continue
 
             received_messages = messages.get('messages', [])
+            has_more = messages.get('has_more', False)
             # Edge case: self-addressed messages (sender == receiver), i.e. a company genuinely
             # invoicing itself. The outgoing invoice already carries the message UUID, so the
             # duplicate check would wrongly discard the incoming document.
@@ -274,14 +298,17 @@ class AccountEdiProxyClientUser(models.Model):
             if not message_uuids:
                 continue
 
-            need_retrigger = need_retrigger or len(message_uuids) > job_count
-            message_uuids = message_uuids[:job_count]
+            need_retrigger = need_retrigger or has_more
 
             # retrieve attachments for filtered messages
             all_messages = edi_user._call_peppol_proxy(
                 endpoint=edi_user._get_peppol_proxy_endpoint('1/get_document'),
                 params={'message_uuids': message_uuids},
             )
+            # The sender identifier is only returned by `get_all_documents`.
+            uuid_to_sender = {message['uuid']: message.get('sender') for message in received_messages}
+            for uuid, content in all_messages.items():
+                content.setdefault('sender', uuid_to_sender.get(uuid))
 
             processed_uuids, moves = edi_user._peppol_process_new_messages(all_messages)
 
@@ -329,7 +356,7 @@ class AccountEdiProxyClientUser(models.Model):
                     "mimetype": mimetype,
                 }
             )
-            if move := self._peppol_import_invoice(attachment, None, content['state'], uuid):
+            if move := self.with_context(peppol_sender_identifier=content.get('sender'))._peppol_import_invoice(attachment, None, content['state'], uuid):
                 # Only acknowledge when we saved the document somewhere
                 processed_uuids.append(uuid)
                 if not isinstance(move, bool):
@@ -485,12 +512,16 @@ class AccountEdiProxyClientUser(models.Model):
         )
         self.company_id.account_peppol_proxy_state = 'sender'
 
+    def _get_peppol_supported_document_types(self):
+        self.ensure_one()
+        return self.company_id._peppol_supported_document_types()
+
     def _peppol_register_receiver(self):
         # remove in master
         self.ensure_one()
         params = {
             'company_details': self._get_company_details(),
-            'supported_identifiers': list(self.company_id._peppol_supported_document_types())
+            'supported_identifiers': list(self._get_peppol_supported_document_types())
         }
         self._call_peppol_proxy(
             endpoint=self._get_peppol_proxy_endpoint('1/register_receiver'),
@@ -515,7 +546,7 @@ class AccountEdiProxyClientUser(models.Model):
             endpoint=self._get_peppol_proxy_endpoint('1/register_sender_as_receiver'),
             params={
                 'migration_key': company.sudo().account_peppol_migration_key,
-                'supported_identifiers': list(company._peppol_supported_document_types())
+                'supported_identifiers': list(self._get_peppol_supported_document_types())
             },
         )
         # once we sent the migration key over, we don't need it

@@ -209,11 +209,66 @@ class TestL10nPlEdi(AccountTestInvoicingCommon, CronMixinCase):
         self._assert_export_invoice(credit_note, 'standerd_fa3_credit_note.xml')
 
     @freeze_time('2026-01-23')
-    def test_ksef_fa3_reverse_charge(self):
-        invoice_lines = self._prepare_invoice_line(product_id=self.product.id, quantity=1,
-        price_unit=1000.0, tax_ids=[Command.set(self.env['account.chart.template'].ref('vs_stal').ids)])
-        invoice = self._create_invoice(invoice_date=fields.Date.today(), partner_id=self.partner_pl,
-        invoice_line_ids=[invoice_lines], post=True)
+    def test_ksef_fa3_reverse_charge_np_ii(self):
+        """
+        Intra-EU B2B service (np II, art. 100 ust. 1 pkt 4):
+        - the invoice is flagged as reverse charge (P_18 = 1)
+        - the base is reported only in P_13_9, since P_13_8 excludes it.
+        - P_13_10 must not be present: it is reserved for domestic reverse charge.
+        """
+        partner_be = self.env['res.partner'].create({
+            'name': 'Test Customer BE',
+            'is_company': True,
+            'country_id': self.env.ref('base.be').id,
+            'vat': 'BE0477472701',
+            'street': 'Rue de la Loi 16',
+            'city': 'Brussels',
+            'zip': '1000',
+        })
+        eu_service_tax = self.env['account.chart.template'].ref('vs_dostu')
+        service_product = self._create_product(name='EU Service', type='service', taxes_id=[Command.set(eu_service_tax.ids)])
+        invoice = self._create_invoice(
+            invoice_date=fields.Date.today(),
+            partner_id=partner_be,
+            invoice_line_ids=[
+                Command.create({'product_id': service_product.id, 'quantity': 1, 'price_unit': 500.0, 'tax_ids': eu_service_tax.ids}),
+            ],
+            post=True)
+        self._assert_export_invoice(invoice, 'standard_fa3_format_invoice_reverse_charge_only_np_II.xml')
+
+    @freeze_time('2026-01-23')
+    def test_ksef_fa3_reverse_charge_domestic(self):
+        """
+        Domestic reverse charge (oo, K_31) is the only base reported in P_13_10, even when the invoice
+        also contains an np II line.
+        """
+        tag_model = self.env['account.account.tag']
+        plus_k_31 = tag_model.search(tag_model._get_tax_tags_domain('K_31', self.country_pl.id, sign='+'))
+        minus_k_31 = tag_model.search(tag_model._get_tax_tags_domain('K_31', self.country_pl.id, sign='-'))
+        domestic_reverse_charge_tax = self.env['account.tax'].create({
+            'name': '0% oo',
+            'amount': 0.0,
+            'amount_type': 'percent',
+            'type_tax_use': 'sale',
+            'country_id': self.country_pl.id,
+            'invoice_repartition_line_ids': [
+                Command.create({'repartition_type': 'base', 'tag_ids': plus_k_31.ids}),
+                Command.create({'repartition_type': 'tax'}),
+            ],
+            'refund_repartition_line_ids': [
+                Command.create({'repartition_type': 'base', 'tag_ids': minus_k_31.ids}),
+                Command.create({'repartition_type': 'tax'}),
+            ],
+        })
+        eu_service_tax = self.env['account.chart.template'].ref('vs_dostu')
+        invoice = self._create_invoice(
+            invoice_date=fields.Date.today(),
+            partner_id=self.partner_pl,
+            invoice_line_ids=[
+                Command.create({'product_id': self.product_a.id, 'quantity': 1, 'price_unit': 1000.0, 'tax_ids': eu_service_tax.ids}),
+                Command.create({'product_id': self.product_a.id, 'quantity': 1, 'price_unit': 500.0, 'tax_ids': domestic_reverse_charge_tax.ids}),
+            ],
+            post=True)
         self._assert_export_invoice(invoice, 'standard_fa3_format_invoice_reverse_charge.xml')
 
     @freeze_time('2026-01-23')
@@ -305,7 +360,7 @@ class TestL10nPlEdi(AccountTestInvoicingCommon, CronMixinCase):
                 'product_id': self.product_a.id,
                 'quantity': 1,
                 'price_unit': 1000.0,
-                'tax_ids': [],
+                'tax_ids': [self.env['account.chart.template'].ref('vs_kraj_0').id],
             })],
         })
         invoice.action_post()
@@ -379,6 +434,22 @@ class TestL10nPlEdi(AccountTestInvoicingCommon, CronMixinCase):
         expected_acc = '12345678900000000012345678'
         self.assertEqual(self._get_xml_value(xml, "//ns:Platnosc/ns:RachunekBankowy/ns:NrRB"), expected_acc)
         self.assertEqual(self._get_xml_value(xml, "//ns:Platnosc/ns:RachunekBankowy/ns:NazwaBanku"), 'Test Bank PL')
+
+    def test_credit_note_omits_short_bank_account(self):
+        """
+        Test that KSeF omits RachunekBankowy when NrRB does not meet the KSeF specification requirements.
+        """
+        foreign_partner = self.partner_a
+        foreign_partner.write({
+            'bank_ids': [
+                Command.create({
+                    'acc_number': '19881841',
+                    'allow_out_payment': True,
+        })]})
+        invoice_line = self._prepare_invoice_line(product_id=self.product_a.id, quantity=1, price_unit=1000.0)
+        credit_note = self._create_invoice(move_type='out_refund', invoice_line_ids=[invoice_line], partner_id=foreign_partner.id, post=True)
+        xml = credit_note._l10n_pl_edi_render_xml()
+        self.assertFalse(self._get_xml_nodes(xml, "//ns:Platnosc/ns:RachunekBankowy"))
 
     @freeze_time('2026-01-23')
     def test_payment_terms_structure(self):
@@ -470,6 +541,43 @@ class TestL10nPlEdi(AccountTestInvoicingCommon, CronMixinCase):
         self._assert_export_invoice(invoice, 'fa3_invoice_foreign_currency.xml')
 
     @freeze_time('2026-01-23')
+    def test_advance_invoice_in_foreign_currency(self):
+        """
+        KursWalutyZ must be present for ZAL and KOR_ZAL invoices in a foreign
+        currency, since the FA(3) schema requires the exchange rate on both the
+        advance invoice and its correction.
+        """
+        self.env.ref('base.EUR').active = True
+
+        invoice = self.env['account.move'].create({
+            'move_type': 'out_invoice',
+            'partner_id': self.partner_pl.id,
+            'invoice_date': fields.Date.today(),
+            'currency_id': self.env.ref('base.EUR').id,
+            'invoice_line_ids': [Command.create({
+                'product_id': self.product_a.id,
+                'quantity': 1,
+                'price_unit': 10.0,
+            })],
+            'invoice_currency_rate': '2',
+        })
+        invoice.action_post()
+
+        # ZAL + foreign currency: KursWalutyZ must be present.
+        # l10n_pl_edi doesn't depend on sale, so a real down-payment invoice can't be created here.
+        with patch.object(self.env.registry['account.move'], '_l10n_pl_edi_get_ksef_invoice_type', return_value='ZAL'):
+            xml_zal = invoice._l10n_pl_edi_render_xml()
+        self.assertEqual(self._get_xml_value(xml_zal, "//ns:Fa/ns:RodzajFaktury"), 'ZAL')
+        self.assertEqual(self._get_xml_value(xml_zal, "//ns:Fa/ns:KodWaluty"), 'EUR')
+        self.assertEqual(self._get_xml_value(xml_zal, "//ns:Fa/ns:KursWalutyZ"), '0.50000')
+
+        # KOR_ZAL + foreign currency: KursWalutyZ must also be present (rate after correction).
+        with patch.object(self.env.registry['account.move'], '_l10n_pl_edi_get_ksef_invoice_type', return_value='KOR_ZAL'):
+            xml_kor_zal = invoice._l10n_pl_edi_render_xml()
+        self.assertEqual(self._get_xml_value(xml_kor_zal, "//ns:Fa/ns:RodzajFaktury"), 'KOR_ZAL')
+        self.assertEqual(self._get_xml_value(xml_kor_zal, "//ns:Fa/ns:KursWalutyZ"), '0.50000')
+
+    @freeze_time('2026-01-23')
     def test_prefiks_podatnika_for_eu_transactions(self):
         """
         Verification that PrefiksPodatnika ('PL') is included in Podmiot1 for invoices
@@ -496,6 +604,24 @@ class TestL10nPlEdi(AccountTestInvoicingCommon, CronMixinCase):
                 self._get_xml_value(xml, "//ns:Podmiot1/ns:PrefiksPodatnika"),
                 'PL',
             )
+
+    @freeze_time('2026-01-23')
+    def test_ksef_fa3_buyer_vat_identification(self):
+        self.partner_a.write({
+            'country_id': self.env.ref('base.de').id,
+            'vat': 'DE286808614',
+        })
+        ident = "//ns:Podmiot2/ns:DaneIdentyfikacyjne"
+        for tax_ref, product_type in [('vs_unia', 'consu'), ('vs_dostu', 'service')]:
+            with self.subTest(tax_ref=tax_ref):
+                tax = self.env['account.chart.template'].ref(tax_ref)
+                product = self._create_product(name='EU Product', type=product_type, taxes_id=tax.ids)
+                invoice_line = self._prepare_invoice_line(product_id=product.id, quantity=1, price_unit=1000.0)
+                invoice = self._create_invoice(invoice_line_ids=[invoice_line], partner_id=self.partner_a.id, post=True)
+                xml = invoice._l10n_pl_edi_render_xml()
+                self.assertEqual(self._get_xml_value(xml, f"{ident}/ns:KodUE"), 'DE')
+                self.assertEqual(self._get_xml_value(xml, f"{ident}/ns:NrVatUE"), '286808614')
+                self.assertFalse(self._get_xml_nodes(xml, f"{ident}/ns:NrID"))
 
     @freeze_time('2026-01-23')
     def test_ksef_fa3_eu_service_b2b_includes_p13_9(self):
@@ -1009,6 +1135,48 @@ class TestL10nPlEdi(AccountTestInvoicingCommon, CronMixinCase):
         new_bill = self.env['account.move'].search([('l10n_pl_edi_number', '=', 'KSEF-NEW-BILL-001')])
         self.assertTrue(new_bill)
 
+    @freeze_time('2026-09-03')
+    def test_l10n_pl_edi_download_bill_populated_windows(self):
+        """Fetch all windows and pages, even after finding an already imported bill."""
+        moves = self.env['account.move'].with_company(self.company)
+        moves.create({
+            'move_type': 'in_invoice',
+            'invoice_date': '2025-10-02',
+            'l10n_pl_edi_number': 'KSEF-OLD-BILL',
+            'l10n_pl_edi_status': 'fetched',
+        })
+        pages = [
+            ('2025-10-02', '2025-12-02', 0, False, []),
+            ('2025-12-02', '2026-02-02', 0, False, []),
+            ('2026-02-02', '2026-04-02', 0, True, ['KSEF-OLD-BILL']),
+            ('2026-02-02', '2026-04-02', 1, False, ['KSEF-BOUNDARY-BILL']),
+            ('2026-04-02', '2026-06-02', 0, False, ['KSEF-BOUNDARY-BILL', 'KSEF-SPRING-BILL']),
+            ('2026-06-02', '2026-08-02', 0, False, []),
+            ('2026-08-02', '2026-09-04', 0, True, ['KSEF-SUMMER-BILL']),
+            ('2026-08-02', '2026-09-04', 1, False, ['KSEF-NEWEST-BILL']),
+        ]
+        expected_pages = iter(pages)
+
+        def query_invoice_metadata(query_criteria, page_size=100, page_offset=0):
+            date_from, date_to, expected_offset, has_more, numbers = next(expected_pages)
+            self.assertEqual(query_criteria['dateRange'], {
+                'from': f'{date_from}T00:00:00',
+                'to': f'{date_to}T00:00:00',
+                'dateType': 'Invoicing',
+            })
+            self.assertEqual(page_offset, expected_offset)
+            return {'hasMore': has_more, 'invoices': [{'ksefNumber': number} for number in numbers]}
+
+        with patch.object(KsefApiService, 'query_invoice_metadata', side_effect=query_invoice_metadata) as metadata:
+            self.assertFalse(moves._fetch_bills_metadata(KsefApiService(self.company)))
+
+        self.assertEqual(metadata.call_count, len(pages))
+        bills = moves.search([('l10n_pl_edi_status', '=', 'fetch_ready')])
+        self.assertEqual(set(bills.mapped('l10n_pl_edi_number')), {
+            'KSEF-BOUNDARY-BILL', 'KSEF-SPRING-BILL', 'KSEF-SUMMER-BILL', 'KSEF-NEWEST-BILL',
+        })
+        self.assertEqual(len(bills), 4)
+
     def test_ksef_bill_import_dynamic_taxes_and_fiscal_position(self):
         """ Test that importing a KSeF bill maps taxes dynamically using amounts and fiscal positions. """
 
@@ -1028,3 +1196,91 @@ class TestL10nPlEdi(AccountTestInvoicingCommon, CronMixinCase):
             bill.invoice_line_ids.mapped('tax_ids.amount'),
             [23.0, 23.0, 5.0],
         )
+
+    @freeze_time('2026-01-23')
+    def test_scenario_correction_ksef_not_sent(self):
+        """Test that the credit note of an Invoice NOT sent/accepted in KSeF falls back to <NrKSeFN>1</NrKSeFN> tag."""
+        invoice = self.standard_invoice
+        invoice.action_post()
+
+        reversal_wizard = self.env['account.move.reversal'].create({
+            'reason': 'Correction of an invoice',
+            'journal_id': invoice.journal_id.id,
+            'move_ids': invoice.ids,
+        })
+        reversal_wizard.refund_moves()
+        credit_note = invoice.reversal_move_ids
+        credit_note.action_post()
+
+        xml = credit_note._l10n_pl_edi_render_xml()
+        self.assertEqual(self._get_xml_value(xml, "//ns:RodzajFaktury"), 'KOR')
+        self.assertEqual(self._get_xml_value(xml, "//ns:DaneFaKorygowanej/ns:NrKSeFN"), '1')
+        self.assertFalse(self._get_xml_nodes(xml, "//ns:DaneFaKorygowanej/ns:NrKSeF"))
+        self.assertFalse(self._get_xml_nodes(xml, "//ns:DaneFaKorygowanej/ns:NrKSeFFaKorygowanej"))
+
+    @freeze_time('2026-01-23')
+    def test_scenario_correction_ksef_accepted(self):
+        """Test that the credit note of an Invoice already accepted in KSeF use
+        <NrKSeF>1</NrKSeF> and <NrKSeFFaKorygowanej> tags instead of the fallback"""
+        invoice = self.standard_invoice
+        invoice.action_post()
+
+        fake_ksef_number = '5795955811-20260123-123456-78'
+        with (
+            patch.object(KsefApiService, 'open_ksef_session'),
+            patch.object(KsefApiService, 'send_invoice', return_value={'referenceNumber': '999999'}),
+            patch.object(KsefApiService, 'get_invoice_status', return_value={
+                'ksefNumber': fake_ksef_number,
+                'status': {'code': 200},
+            })
+        ):
+            wizard = self.env['account.move.send.wizard'].with_company(self.company).create({
+                'move_id': invoice.id,
+                'extra_edi_checkboxes': {'pl_ksef': {'checked': True}}
+            })
+            wizard.action_send_and_print()
+
+        self.assertEqual(invoice.l10n_pl_edi_status, 'accepted')
+        self.assertEqual(invoice.l10n_pl_edi_number, fake_ksef_number)
+
+        reversal_wizard = self.env['account.move.reversal'].create({
+            'reason': 'Correction of KSeF accepted invoice',
+            'journal_id': invoice.journal_id.id,
+            'move_ids': invoice.ids,
+        })
+        reversal_wizard.refund_moves()
+        credit_note = invoice.reversal_move_ids
+        credit_note.action_post()
+
+        xml = credit_note._l10n_pl_edi_render_xml()
+        self.assertEqual(self._get_xml_value(xml, "//ns:RodzajFaktury"), 'KOR')
+        self.assertEqual(self._get_xml_value(xml, "//ns:DaneFaKorygowanej/ns:NrKSeF"), '1')
+        self.assertEqual(self._get_xml_value(xml, "//ns:DaneFaKorygowanej/ns:NrKSeFFaKorygowanej"), fake_ksef_number)
+        self.assertFalse(self._get_xml_nodes(xml, "//ns:DaneFaKorygowanej/ns:NrKSeFN"))
+
+    def test_export_error_with_no_tax(self):
+        """
+        Test that the export raises an error if an invoice line does not have a tax.
+        """
+        invoice = self.env['account.move'].create({
+            'move_type': 'out_invoice',
+            'partner_id': self.partner_pl.id,
+            'invoice_date': fields.Date.today(),
+            'currency_id': self.env.ref('base.PLN').id,
+            'invoice_line_ids': [
+                Command.create({
+                    'product_id': self.product_a.id,
+                    'quantity': 1,
+                    'price_unit': 1000.0,
+                    'tax_ids': []
+                }),
+                Command.create({
+                    'display_type': 'line_note',
+                    'name': 'note line 1'
+                })
+            ],
+        })
+        invoice.action_post()
+
+        wizard = self.env['account.move.send.wizard'].create({'move_id': invoice.id})
+        self.assertEqual(set(wizard.alerts), {'tax_missing'})

@@ -138,6 +138,7 @@ class PosOrder(models.Model):
         pass
 
     def l10n_es_edi_verifactu_button_send(self):
+        self.check_access('write')
         self._l10n_es_edi_verifactu_mark_for_next_batch()
 
     def _l10n_es_edi_verifactu_check(self, cancellation=False):
@@ -151,6 +152,10 @@ class PosOrder(models.Model):
             errors.append(_("Veri*Factu documents can only be generated for invoiced Point of Sale Orders for cancellation purpose."))
 
         return errors
+
+    def l10n_es_edi_verifactu_get_invoice_name(self):
+        self.ensure_one()
+        return self.account_move.name if self.account_move else self.name
 
     def _l10n_es_edi_verifactu_get_record_values(self, cancellation=False):
         self.ensure_one()
